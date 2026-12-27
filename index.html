@@ -21,29 +21,29 @@
 <button id="clear">New person (clear)</button>
 <script>
 const SERVICE='6e400001-b5a3-f393-e0a9-e50e24dcca9e', TX='6e400003-b5a3-f393-e0a9-e50e24dcca9e';
-const SIZE=34, $=id=>document.getElementById(id);
-let rows=[], refs=[], lastN=0, lost=0, started=false, saved=true, device=null;
+const COLS='n,t_us,batch,red,ir,green,ax,ay,az,gx,gy,gz,contact,state,cn,filt,bp_red,bp_ir,peak,peak_n,rawRR_ms,cleanedRR_ms,hr_ema_raw,hr_cleaned,rmssd_raw,rmssd_cleaned,q_verdict,q_acf,q_R,q_acc_std,q_gyr_max,q_tmpl,q_good,q_hr,q_pi';
+const NCOL=COLS.split(',').length, $=id=>document.getElementById(id);
+const dec=new TextDecoder();
+let rows=[], refs=[], lastN=0, lost=0, started=false, saved=true, device=null, tail='', shown='';
 
-function parse(v){                       // DataView -> array of samples
-  const out=[];
-  for(let o=0;o+SIZE<=v.byteLength;o+=SIZE){
-    const u=i=>v.getUint32(o+i,true), s=i=>v.getInt16(o+i,true);
-    out.push({n:u(0),contact:v.getUint8(o+32),row:[u(0),u(4),v.getUint8(o+33),u(8),u(12),u(16),
-      (s(20)/1000).toFixed(3),(s(22)/1000).toFixed(3),(s(24)/1000).toFixed(3),
-      (s(26)/10).toFixed(1),(s(28)/10).toFixed(1),(s(30)/10).toFixed(1),v.getUint8(o+32)].join(',')});
+function onLine(line){
+  const f=line.split(',');
+  if(f.length!==NCOL) return;            // broken or header line
+  const n=+f[0];
+  if(f[12]==='1') started=true;          // recording begins at first contact
+  if(started){
+    if(lastN && n>lastN+1) lost+=n-lastN-1;
+    rows.push(line); lastN=n; saved=false;
   }
-  return out;
+  if(f[31]!=='') shown=f[32]==='1' ? 'HR '+Math.round(+f[33])+' bpm' : 'HR --';
+  if(n%25===0) $('status').textContent=(f[12]==='1'?'Contact ON':'No contact')+
+    '\n'+(f[12]==='1'?shown:'HR --')+
+    '\nRecorded: '+(rows.length/100).toFixed(0)+' s\nLost lines: '+lost+'\nReferences: '+refs.length;
 }
 function onData(e){
-  for(const p of parse(e.target.value)){
-    if(p.contact) started=true;          // recording begins at first contact
-    if(started){
-      if(lastN && p.n>lastN+1) lost+=p.n-lastN-1;
-      rows.push(p.row); lastN=p.n; saved=false;
-    }
-    if(p.n%25===0) $('status').textContent=(p.contact?'Contact ON':'No contact')+
-      '\nRecorded: '+(rows.length/100).toFixed(0)+' s\nLost samples: '+lost+'\nReferences: '+refs.length;
-  }
+  const parts=(tail+dec.decode(e.target.value)).split('\n');
+  tail=parts.pop();                      // keep the unfinished line
+  parts.forEach(onLine);
 }
 async function connect(){
   try{
@@ -51,7 +51,7 @@ async function connect(){
     device.addEventListener('gattserverdisconnected',()=>$('status').textContent='Disconnected. Save your data.');
     const server=await device.gatt.connect();
     const ch=await (await server.getPrimaryService(SERVICE)).getCharacteristic(TX);
-    lastN=0;                             // board restarts n on each connection
+    lastN=0; tail='';                    // board restarts n on each connection
     ch.addEventListener('characteristicvaluechanged',onData);
     await ch.startNotifications();
     $('status').textContent='Connected. Place the sensor.';
@@ -66,7 +66,7 @@ $('mark').onclick=()=>{
 };
 $('save').onclick=()=>{
   if(!rows.length) return alert('Nothing recorded yet');
-  const text=['# id='+$('pid').value,...refs,'n,t_us,batch,red,ir,green,ax,ay,az,gx,gy,gz,contact',...rows].join('\n')+'\n';
+  const text=['# id='+$('pid').value,...refs,COLS,...rows].join('\n')+'\n';
   const a=document.createElement('a');
   a.href=URL.createObjectURL(new Blob([text],{type:'text/csv'}));
   a.download=($('pid').value.replace(/[^\w-]/g,'_')||'ppg')+'_'+Date.now()+'.csv';

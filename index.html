@@ -18,8 +18,146 @@
 <input id="ref" type="number" inputmode="numeric" placeholder="Reference HR (watch / oximeter)">
 <button id="mark">Add reference HR</button>
 <button id="save">Save CSV</button>
+<button id="analyse">Analyse recording</button>
+<pre id="report" style="white-space:pre-wrap;font-size:13px"></pre>
 <button id="clear">New person (clear)</button>
+<script type="text/plain" id="hrcheck">
+#!/usr/bin/env python3
+"""python hrcheck.py file.csv [more files]   (capture_hr_v4_full logs, no extra packages)"""
+import sys, math, statistics as st
+
+def biquad(c, s, x):
+    b0,b1,b2,a1,a2 = c
+    y = b0*x + s[0]; s[0] = b1*x - a1*y + s[1]; s[1] = b2*x - a2*y
+    return y
+C0 = (0.978030,-1.956060,0.978030,-1.955574,0.956540)
+C1 = (0.046132,0.092264,0.046132,-1.307285,0.491812)
+
+def analyse(buf, raw, min_beats):
+    W=len(buf); m0=sum(buf)/W; x=[v-m0 for v in buf]
+    thr=0.5*math.sqrt(sum(v*v for v in x)/W)
+    pk=[]; last=-33
+    for i in range(25, W-25):
+        if x[i]<=thr or i-last<33 or len(pk)>=40: continue
+        if x[i]>=max(x[i-25:i+26]): pk.append(i); last=i
+    use=[p-25 for p in pk if p>=25 and p+45<=W]
+    if len(use)<min_beats: return 0,0,0
+    tpl=[st.median([x[u+k] for u in use]) for k in range(70)]
+    tm=sum(tpl)/70; tot=0
+    for u in use:
+        v=x[u:u+70]; vm=sum(v)/70
+        sxy=sum((a-vm)*(b-tm) for a,b in zip(v,tpl)); sxx=sum((a-vm)**2 for a in v); syy=sum((b-tm)**2 for b in tpl)
+        if sxx>0 and syy>0: tot+=sxy/math.sqrt(sxx*syy)
+    amp=[x[p]-min(x[max(p-40,0):p+1]) for p in pk]
+    pi=100*st.median(amp)/(sum(raw)/W)
+    gap=[b-a for a,b in zip(pk,pk[1:])]; md=st.median(gap)
+    g=[v for v in gap if abs(v-md)<=0.25*md]
+    return tot/len(use), pi, (6000*len(g)/sum(g) if g else 0)
+
+def seconds(ir, win=600, min_beats=5):
+    """one (second, score, PI, hr) per second of one contact period"""
+    s0=[-C0[0]*ir[0], C0[2]*ir[0]]; s1=[0,0]; buf=[]; raw=[]; out=[]
+    for i,v in enumerate(ir):
+        buf.append(-biquad(C1,s1,biquad(C0,s0,v))); raw.append(v)
+        if (i+1)%100==0 and len(buf)>=win: out.append(((i+1)//100,)+analyse(buf[-win:],raw[-win:],min_beats))
+    return out
+
+def shown(secs, gate=True):
+    """what the user would see: list of (second, hr)"""
+    good=False; run=bad=0; hist=[]; out=[]
+    for t,sc,pi,hr in secs:
+        ok = 40<=hr<=180 and (not gate or pi>=0.10)
+        if good:
+            if not ok or (gate and sc<0.60):
+                bad+=1
+                if bad>=15: good=False; run=0; hist=[]
+                else: out.append((t,st.median(hist)))
+                continue
+            bad=0
+        elif gate:
+            run = run+1 if ok and sc>=0.75 else 0
+            if run==0: hist=[]; continue
+            if run>=2: good=True
+        else:
+            if not ok: continue
+            good=True
+        hist=(hist+[hr])[-5:]
+        if good: out.append((t,st.median(hist)))
+    return out
+
+def timeline(se, out, move):
+    """one line per 10 s block, so good and bad parts of one recording are visible"""
+    vis=dict(out)
+    for a in range(0, se[-1][0]+1, 10):
+        blk=[r for r in se if a<=r[0]<a+10]
+        if len(blk)<3: continue
+        sc=st.median(r[1] for r in blk); pi=st.median(r[2] for r in blk)
+        lab='GOOD' if sc>=0.75 and pi>=0.10 else 'WEAK' if sc<0.60 or pi<0.10 else 'OK'
+        h=[vis[r[0]] for r in blk if r[0] in vis]
+        hr=f'HR shown {min(h):.0f}-{max(h):.0f}' if h else 'nothing shown'
+        print(f'      {blk[0][0]:3d}-{blk[-1][0]:3d} s  {lab:6s}  score {sc:.2f}  PI {pi:.2f}  {hr}'+(f'  (moved {m} s)' if (m:=sum(move[blk[0][0]-1:blk[-1][0]])) else ''))
+
+def moving(rows):
+    """True for each second with motion: acc std > 0.03 g or gyro > 30 dps"""
+    out=[]
+    for i in range(0, len(rows), 100):
+        b=rows[i:i+100]
+        out.append(len(b)>1 and (st.pstdev(math.dist((0,0,0),r[1:4]) for r in b)>0.03 or max(math.dist((0,0,0),r[4:7]) for r in b)>30))
+    return out
+
+def contacts(path):
+    seg=[]; cur=[]
+    for line in open(path, errors='ignore').read().replace('\r','\n').split('\n'):
+        p=line.split(',')
+        if not line[:1].isdigit() or len(p)<13: continue
+        if p[12]=='1': cur.append([float(p[4])]+[float(v) for v in p[6:12]])
+        elif cur: seg.append(cur); cur=[]
+    if cur: seg.append(cur)
+    return seg
+
+if __name__=='__main__':
+    for path in sys.argv[1:]:
+        print('\n'+path)
+        segs=[s for s in contacts(path) if len(s)>=800]
+        if not segs: print('  no contact period of 8 s or more (needs a capture v4 CSV)'); continue
+        for n,rows in enumerate(segs,1):
+            ir=[r[0] for r in rows]
+            se=seconds(ir); out=shown(se)
+            sc=st.median(s[1] for s in se); pi=st.median(s[2] for s in se)
+            frac=len(out)/len(se)
+            verdict='WEAK' if frac<0.5 else 'GOOD' if sc>=0.75 and pi>=0.10 else 'OK (usable, not strong)'
+            print(f'  contact {n}: {len(ir)/100:.0f} s  ->  {verdict}')
+            print(f'    typical score {sc:.2f}   typical PI {pi:.2f} %')
+            if out:
+                h=[v for _,v in out]
+                print(f'    first value at {out[0][0]} s   HR {st.median(h):.0f} (range {min(h):.0f}-{max(h):.0f})   shown {len(out)} of {len(se)} s')
+            else: print('    no value would be shown')
+            print('    over time:')
+            timeline(se, out, moving(rows))
+</script>
 <script>
+let pyodide=null;
+function loadScript(src){
+  return new Promise((ok,no)=>{const s=document.createElement('script');s.src=src;s.onload=ok;
+    s.onerror=()=>no(new Error('could not load Python, check internet'));document.head.appendChild(s);});
+}
+function csvText(){ return ['# id='+$('pid').value,...refs,COLS,...rows].join('\n')+'\n'; }
+async function analyse(){
+  if(!rows.length) return alert('Nothing recorded yet');
+  const text=csvText(), out=[];
+  $('report').textContent='Analysing... (first time takes longer)';
+  try{
+    if(!pyodide){
+      await loadScript('https://cdn.jsdelivr.net/pyodide/v0.26.4/full/pyodide.js');
+      pyodide=await loadPyodide();
+    }
+    pyodide.setStdout({batched:s=>out.push(s)});
+    pyodide.FS.writeFile('rec.csv',text);
+    pyodide.runPython("import sys\nsys.argv=['hrcheck.py','rec.csv']");
+    pyodide.runPython($('hrcheck').textContent);
+    $('report').textContent=out.join('\n');
+  }catch(e){ $('report').textContent='Error: '+e.message; }
+}
 const SERVICE='6e400001-b5a3-f393-e0a9-e50e24dcca9e', TX='6e400003-b5a3-f393-e0a9-e50e24dcca9e';
 const COLS='n,t_us,batch,red,ir,green,ax,ay,az,gx,gy,gz,contact,state,cn,filt,bp_red,bp_ir,peak,peak_n,rawRR_ms,cleanedRR_ms,hr_ema_raw,hr_cleaned,rmssd_raw,rmssd_cleaned,q_verdict,q_acf,q_R,q_acc_std,q_gyr_max,q_tmpl,q_good,q_hr,q_pi';
 const NCOL=COLS.split(',').length, $=id=>document.getElementById(id);
@@ -66,15 +204,16 @@ $('mark').onclick=()=>{
 };
 $('save').onclick=()=>{
   if(!rows.length) return alert('Nothing recorded yet');
-  const text=['# id='+$('pid').value,...refs,COLS,...rows].join('\n')+'\n';
+  const text=csvText();
   const a=document.createElement('a');
   a.href=URL.createObjectURL(new Blob([text],{type:'text/csv'}));
   a.download=($('pid').value.replace(/[^\w-]/g,'_')||'ppg')+'_'+Date.now()+'.csv';
   a.click(); saved=true;
 };
+$('analyse').onclick=analyse;
 $('clear').onclick=()=>{
   if(!saved && !confirm('Data not saved. Clear anyway?')) return;
-  rows=[]; refs=[]; lost=0; lastN=0; started=false; saved=true; $('pid').value='';
+  $('report').textContent=''; rows=[]; refs=[]; lost=0; lastN=0; started=false; saved=true; $('pid').value='';
   $('status').textContent=device&&device.gatt.connected?'Connected. Place the sensor.':'Not connected';
 };
 if(!navigator.bluetooth) $('status').textContent='This browser has no Web Bluetooth. Use Chrome on Android.';

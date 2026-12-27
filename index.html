@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PPG Recorder</title>
+<style>
+ body{font-family:system-ui,sans-serif;max-width:480px;margin:auto;padding:16px}
+ input,button{font-size:18px;padding:12px;margin:6px 0;width:100%;box-sizing:border-box}
+ #status{font-size:20px;white-space:pre-line;margin:12px 0}
+</style>
+</head>
+<body>
+<h2>PPG Recorder</h2>
+<input id="pid" placeholder="Person ID, e.g. P01_left_wrist">
+<button id="connect">Connect</button>
+<div id="status">Not connected</div>
+<input id="ref" type="number" inputmode="numeric" placeholder="Reference HR (watch / oximeter)">
+<button id="mark">Add reference HR</button>
+<button id="save">Save CSV</button>
+<button id="clear">New person (clear)</button>
+<script>
+const SERVICE='6e400001-b5a3-f393-e0a9-e50e24dcca9e', TX='6e400003-b5a3-f393-e0a9-e50e24dcca9e';
+const SIZE=34, $=id=>document.getElementById(id);
+let rows=[], refs=[], lastN=0, lost=0, started=false, saved=true, device=null;
+
+function parse(v){                       // DataView -> array of samples
+  const out=[];
+  for(let o=0;o+SIZE<=v.byteLength;o+=SIZE){
+    const u=i=>v.getUint32(o+i,true), s=i=>v.getInt16(o+i,true);
+    out.push({n:u(0),contact:v.getUint8(o+32),row:[u(0),u(4),v.getUint8(o+33),u(8),u(12),u(16),
+      (s(20)/1000).toFixed(3),(s(22)/1000).toFixed(3),(s(24)/1000).toFixed(3),
+      (s(26)/10).toFixed(1),(s(28)/10).toFixed(1),(s(30)/10).toFixed(1),v.getUint8(o+32)].join(',')});
+  }
+  return out;
+}
+function onData(e){
+  for(const p of parse(e.target.value)){
+    if(p.contact) started=true;          // recording begins at first contact
+    if(started){
+      if(lastN && p.n>lastN+1) lost+=p.n-lastN-1;
+      rows.push(p.row); lastN=p.n; saved=false;
+    }
+    if(p.n%25===0) $('status').textContent=(p.contact?'Contact ON':'No contact')+
+      '\nRecorded: '+(rows.length/100).toFixed(0)+' s\nLost samples: '+lost+'\nReferences: '+refs.length;
+  }
+}
+async function connect(){
+  try{
+    device=await navigator.bluetooth.requestDevice({filters:[{services:[SERVICE]}]});
+    device.addEventListener('gattserverdisconnected',()=>$('status').textContent='Disconnected. Save your data.');
+    const server=await device.gatt.connect();
+    const ch=await (await server.getPrimaryService(SERVICE)).getCharacteristic(TX);
+    lastN=0;                             // board restarts n on each connection
+    ch.addEventListener('characteristicvaluechanged',onData);
+    await ch.startNotifications();
+    $('status').textContent='Connected. Place the sensor.';
+    try{ await navigator.wakeLock.request('screen'); }catch(e){}
+  }catch(e){ $('status').textContent='Error: '+e.message; }
+}
+$('connect').onclick=connect;
+$('mark').onclick=()=>{
+  const hr=$('ref').value;
+  if(!hr||!rows.length) return alert('Start recording and type a value first');
+  refs.push('# ref_hr='+hr+' at_n='+lastN); $('ref').value=''; saved=false;
+};
+$('save').onclick=()=>{
+  if(!rows.length) return alert('Nothing recorded yet');
+  const text=['# id='+$('pid').value,...refs,'n,t_us,batch,red,ir,green,ax,ay,az,gx,gy,gz,contact',...rows].join('\n')+'\n';
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([text],{type:'text/csv'}));
+  a.download=($('pid').value.replace(/[^\w-]/g,'_')||'ppg')+'_'+Date.now()+'.csv';
+  a.click(); saved=true;
+};
+$('clear').onclick=()=>{
+  if(!saved && !confirm('Data not saved. Clear anyway?')) return;
+  rows=[]; refs=[]; lost=0; lastN=0; started=false; saved=true; $('pid').value='';
+  $('status').textContent=device&&device.gatt.connected?'Connected. Place the sensor.':'Not connected';
+};
+if(!navigator.bluetooth) $('status').textContent='This browser has no Web Bluetooth. Use Chrome on Android.';
+</script>
+</body>
+</html>
